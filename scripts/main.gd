@@ -9,6 +9,7 @@ const RigData := preload("res://scripts/rig_data.gd")
 const Puppet := preload("res://scripts/puppet.gd")
 const FramesData := preload("res://scripts/frames_data.gd")
 const LevelsData := preload("res://scripts/levels_data.gd")
+const LevelTuning := preload("res://scripts/level_tuning.gd")
 const Meta := preload("res://scripts/meta.gd")
 const HERO_H := 13.5      # hero height in world cells
 const ROOM_H := 24
@@ -509,6 +510,9 @@ func wy(y: float) -> float:
 func start_level(i: int, override := {}) -> void:
 	level_idx = i
 	L = override if not override.is_empty() else LEVELS[i]
+	if override.is_empty() and LevelTuning.TUNE.has(i + 1):
+		L = L.duplicate()
+		L.merge(LevelTuning.TUNE[i + 1], true)
 	theme = THEMES[L.theme]
 	collect = str(L.get("mode", "")) == "collect"
 	bonus = str(L.get("mode", "")) == "bonus"
@@ -604,6 +608,7 @@ func start_level(i: int, override := {}) -> void:
 	pour_rate = shaft_cap * 0.07 / 2.5
 	trap = str(L.get("trap", "")) if SEALED_CHAMBER_ON and not L.boss else ""
 	trap_time = (45.0 + L.moves * 2.0 - 2.0 * float(L.get("world", 0))) if dig else (L.moves * 5.0 + 30.0)
+	trap_time = float(L.get("trap_time", trap_time))
 	trap_stun = 0.0
 	pour_left = 3.0 if trap == "" and not (collect or bonus) else 0.0   # the source is still pouring when the level starts
 	pour_mul = 1.0
@@ -4626,6 +4631,17 @@ func _bot_score(mv: Array) -> float:
 	var a: Vector2i = mv[0]
 	var b: Vector2i = mv[1]
 	var s := _near_rub(a.x, a.y) + _near_rub(b.x, b.y) + (0.25 if dig else 0.0) * (a.y + b.y)
+	if _goal_left() > 0:
+		# chase the level's extra goal (bandages, jars, glass, runes, curse) too
+		var best := 99
+		var goal_ids: Array = runes.keys()
+		for id in wrapped:
+			if wrapped[id].goal:
+				goal_ids.append(id)
+		for gid in goal_ids:
+			for p in [a, b]:
+				best = mini(best, absi(int(gid) % COLS - p.x) + absi(int(gid) / COLS - p.y))
+		s += 3.0 if best <= 1 else 1.5 / float(best)
 	if collect:
 		for p in [a, b]:
 			var col := color_at(p.x, p.y)
@@ -4794,7 +4810,7 @@ func _run_balance() -> void:
 				prog = clampf(float(dig_out) / float(DIG_WIN), 0.0, 1.0)
 			elif area0 > 0:
 				prog = 1.0 - clampf(float(area_sand) / float(area0), 0.0, 1.0)
-			var line := "BAL level=%d mode=%s trap=%s boss=%s seed=%d result=%s moves=%d moves_left=%d start_moves=%d progress=%.2f danger_peak=%.2f secs=%d" % [lv + 1, mode, trap, L.boss, sd, outcome, n, end_moves if outcome != "timeout" else moves, start_moves, prog, peak, int(time - t0)]
+			var line := "BAL level=%d mode=%s trap=%s boss=%s seed=%d result=%s moves=%d moves_left=%d start_moves=%d progress=%.2f danger_peak=%.2f secs=%d goal_left=%d danger_end=%.2f" % [lv + 1, mode, trap, L.boss, sd, outcome, n, end_moves if outcome != "timeout" else moves, start_moves, prog, peak, int(time - t0), _goal_left(), hz_p]
 			print(line)
 			if out_path != "":
 				var f := FileAccess.open(out_path, FileAccess.READ_WRITE) if FileAccess.file_exists(out_path) else FileAccess.open(out_path, FileAccess.WRITE)
