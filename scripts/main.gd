@@ -382,7 +382,9 @@ func _ready() -> void:
 			meta.flags[f] = true
 	show_map()
 	ui.show_title()
-	if balance:
+	if OS.get_cmdline_user_args().has("--tapcheck"):
+		_tapcheck()
+	elif balance:
 		_run_balance()
 	elif autotest:
 		_run_autotest()
@@ -4821,4 +4823,60 @@ func _run_balance() -> void:
 			level_gen += 1   # stop the pending win/lose card from this run
 			await wait(0.2)
 	print("BAL done")
+	get_tree().quit()
+
+# ---------- tap check: drives the level 1 tutorial with real pointer events ----------
+func _tap(p: Vector2, down: bool) -> void:
+	var e := InputEventMouseButton.new()
+	e.button_index = MOUSE_BUTTON_LEFT
+	e.pressed = down
+	e.position = p
+	e.global_position = p
+	e.button_mask = MOUSE_BUTTON_MASK_LEFT if down else 0
+	get_viewport().push_input(e)
+
+func _drag_to(a: Vector2, b: Vector2) -> void:
+	_tap(a, true)
+	await wait(0.05)
+	for k in range(1, 6):
+		var m := InputEventMouseMotion.new()
+		m.position = a.lerp(b, k / 5.0)
+		m.global_position = m.position
+		m.button_mask = MOUSE_BUTTON_MASK_LEFT
+		get_viewport().push_input(m)
+		await wait(0.03)
+	_tap(b, false)
+
+func _tapcheck() -> void:
+	await wait(1.0)
+	ui.hide_title()
+	select_level(0)
+	await wait(0.5)
+	begin_level(0, [])
+	await wait(1.0)
+	print("TAP coach_on=", coach_on, " steps=", coach_steps.size())
+	var k := 0
+	while coach_on and k < 10:
+		await wait(0.6)
+		_tap(Vector2(360, 1100), true)
+		await wait(0.05)
+		_tap(Vector2(360, 1100), false)
+		await wait(0.3)
+		k += 1
+		print("TAP after tap ", k, " coach_on=", coach_on, " steps=", coach_steps.size())
+	print("TAP tut_lock=", tut_lock, " tut_move=", tut_move)
+	var m0 := moves
+	# a wrong swap: any legal move that is not the shown one
+	for mv in all_moves():
+		if not ((mv[0] == tut_move[0] and mv[1] == tut_move[1]) or (mv[0] == tut_move[1] and mv[1] == tut_move[0])):
+			await _drag_to(Vector2(cell_cx(mv[0].x), cell_cy(mv[0].y)), Vector2(cell_cx(mv[1].x), cell_cy(mv[1].y)))
+			break
+	await wait(1.5)
+	print("TAP wrong swap: moves ", m0, " -> ", moves, " state=", state)
+	var a: Vector2i = tut_move[0]
+	var b: Vector2i = tut_move[1]
+	await _drag_to(Vector2(cell_cx(a.x), cell_cy(a.y)), Vector2(cell_cx(b.x), cell_cy(b.y)))
+	await wait(3.0)
+	print("TAP shown swap: moves ", m0, " -> ", moves, " tut_lock=", tut_lock, " state=", state)
+	await _shot("tapcheck_end")
 	get_tree().quit()
