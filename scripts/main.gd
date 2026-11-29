@@ -185,6 +185,11 @@ var level_t0 := 0.0
 var boosters_used := []
 var hammer_armed := false
 var tut_move := []
+var tut_lock := false       # very first move of the game: only the shown swap works
+var coach_on := false       # a coach step is on screen: input and every threat timer wait
+var coach_steps: Array = [] # queued steps: {"rect": Rect2, "text": String}
+var coach_after := Callable()
+signal coach_closed
 var sand_top := 0
 var music: AudioStreamPlayer
 var music_key := ""
@@ -290,6 +295,8 @@ var players: Array = []
 
 # ---------- autotest (CI screenshots) ----------
 var autotest := false
+var balance := false
+var end_moves := 0          # moves left at the moment the level was won or lost (for the balance log)
 var shots_dir := ""
 
 func _ready() -> void:
@@ -298,6 +305,9 @@ func _ready() -> void:
 	_load_audio()
 	_load_progress()
 	autotest = OS.get_cmdline_user_args().has("--autotest")
+	balance = OS.get_cmdline_user_args().has("--balance")
+	if balance:
+		autotest = true
 	shots_dir = OS.get_environment("SHOTS_DIR")
 
 	bg_layer = _layer(_draw_bg)
@@ -371,7 +381,9 @@ func _ready() -> void:
 			meta.flags[f] = true
 	show_map()
 	ui.show_title()
-	if autotest:
+	if balance:
+		_run_balance()
+	elif autotest:
 		_run_autotest()
 
 func _layer(fn: Callable) -> Node2D:
@@ -586,6 +598,9 @@ func start_level(i: int, override := {}) -> void:
 	level_gen += 1
 	hero_alpha = 1.0
 	push_time = float(L.get("push", L.time / 4.0))
+	if str(L.get("mode", "")) == "race":
+		# race levels kept a short clock from an old version; pressure follows the level's size like every other level
+		push_time = float(L.get("push", float(L.moves) * 2.2))
 	pour_rate = shaft_cap * 0.07 / 2.5
 	trap = str(L.get("trap", "")) if SEALED_CHAMBER_ON and not L.boss else ""
 	trap_time = (45.0 + L.moves * 2.0 - 2.0 * float(L.get("world", 0))) if dig else (L.moves * 5.0 + 30.0)
@@ -674,6 +689,11 @@ func start_level(i: int, override := {}) -> void:
 	sand_top = shaft.y0
 	hammer_armed = false
 	tut_move = []
+	power_tips_due.clear()
+	coach_on = false
+	coach_steps.clear()
+	coach_after = Callable()
+	ui.hide_coach()
 
 ## Gem areas too small to play in (cut off by debris) are filled with debris instead.
 func _fill_pockets() -> void:
@@ -1870,6 +1890,14 @@ func try_swap(a: Vector2i, b: Vector2i) -> void:
 	var B = grid[b.y][b.x]
 	if A == null or B == null or A.dying or B.dying:
 		return
+	if tut_lock and not tut_move.is_empty() and not all_moves().any(func(mv): return (mv[0] == tut_move[0] and mv[1] == tut_move[1]) or (mv[0] == tut_move[1] and mv[1] == tut_move[0])):
+		tut_lock = false   # a booster changed the board: the shown swap is gone, so any swap works
+		tut_move = []
+	if tut_lock and not tut_move.is_empty() and not ((a == tut_move[0] and b == tut_move[1]) or (a == tut_move[1] and b == tut_move[0])):
+		# first move of the game: only the swap the hand shows
+		play("click", 0.7, -8.0)
+		ui.toast("Try the swap the hand shows!")
+		return
 	if wrapped.has(a.y * COLS + a.x) or wrapped.has(b.y * COLS + b.x):
 		play("bad", 1.0, -8.0)
 		var wid: int = a.y * COLS + a.x if wrapped.has(a.y * COLS + a.x) else b.y * COLS + b.x
@@ -2025,6 +2053,7 @@ func end_turn() -> void:
 			await _shuffle("Shuffling the board!")
 	state = "idle"
 	last_input = time
+	_coach_powers()
 
 func _shuffle(msg := "No moves left. Shuffling!") -> void:
 	ui.toast(msg)
@@ -2048,6 +2077,7 @@ func _shuffle(msg := "No moves left. Shuffling!") -> void:
 # ---------- win / lose ----------
 func _win() -> void:
 	state = "won"
+	end_moves = moves
 	var gen := level_gen
 	hammer_armed = false
 	tut_move = []
@@ -2199,6 +2229,7 @@ func _set_room_mask(v: int) -> void:
 
 func _lose(timed_out := false) -> void:
 	state = "lost"
+	end_moves = moves
 	var gen := level_gen
 	hero_pose = "scared"
 	play("boom", 0.6, -6.0)
@@ -2261,20 +2292,16 @@ func select_level(i: int) -> void:
 		return
 	var lv: Dictionary = LEVELS[i]
 	var m: String = lv.mode
-	var first := not meta.seen("mode_" + m)
 	var badge := "res://assets/gfx/badges/badge_%s.png" % m
-	var text: String = MODES[m].text if first else MODE_SHORT[m]
+	# one short line only: the coach teaches each mechanic inside the level
+	var text: String = MODE_SHORT[m]
 	if lv.boss:
-		var bd: Dictionary = BOSSES[lv.hazard]
-		var acts := []
-		for a in bd.attacks:
-			acts.append(ATTACK_TEXT[a].split("!")[0])
-		text = "%s attacks every %d moves: it %s." % [bd.name, BOSS_EVERY, " or ".join(acts)]
+		text = "Beat %s!" % BOSSES[lv.hazard].name
 	var title: String = MODES[m].title
 	var tk := str(lv.get("trap", "")) if SEALED_CHAMBER_ON and not lv.boss else ""
 	if tk != "":
 		title = "Sealed Chamber"
-		text = TRAP_INFO[tk].text
+		text = "Dig a path down so the sand drains out!"
 	ui.show_intro(i, lv.boss, title, text, load(badge) if ResourceLoader.exists(badge) else null)
 
 func begin_level(i: int, pre: Array) -> void:
@@ -2317,7 +2344,9 @@ func begin_bonus() -> void:
 	state = "idle"
 	last_input = time
 	_music("level_" + L.theme)
-	ui.set_tip("Match as many gems as you can. Every gem is a coin!", 5.0)
+	if meta.seen("coach_bonus"):
+		ui.set_tip("Match as many gems as you can. Every gem is a coin!", 5.0)
+	_tutorial_start()
 
 func _bonus_end() -> void:
 	meta.earn(bonus_coins)
@@ -2443,40 +2472,228 @@ func _hammer_at(cell: Vector2i) -> void:
 		return
 	state = "idle"
 	last_input = time
+	_coach_powers()
 
 # ---------- tutorial and tips ----------
-func _tutorial_start() -> void:
-	if dig:
-		# Sealed Chamber: say the goal in one line every time, and point at a good first move
-		ui.set_tip("Match gems to dig. Make a path to the bottom!", 7.0)
-		var dm := all_moves()
-		dm.sort_custom(func(a, b): return _near_rub(a[0].x, a[0].y) + _near_rub(a[1].x, a[1].y) > _near_rub(b[0].x, b[0].y) + _near_rub(b[1].x, b[1].y))
-		if not dm.is_empty() and not meta.seen("tut_dig"):
-			tut_move = dm[0]
+## The coach: the first time a mechanic shows up, the screen dims except one spot,
+## one short line explains it, and a tap moves on. Every threat waits while it is up.
+## Each mechanic is taught once (saved as "coach_<key>").
+func coach(key: String, steps: Array, after := Callable()) -> bool:
+	if balance or steps.is_empty() or meta.seen("coach_" + key):
+		return false
+	meta.mark("coach_" + key)
+	coach_steps.append_array(steps)
+	if after.is_valid():
+		coach_after = after
+	if not coach_on:
+		coach_on = true
+		hint = []
+		_coach_show()
+	return true
+
+var coach_shots := 0
+
+func _coach_show() -> void:
+	var st: Dictionary = coach_steps[0]
+	ui.show_coach(st.rect, st.text, coach_steps.size() > 1)
+	play("click", 1.2, -8.0)
+	if autotest:
+		# CI: take a picture of every coach step, then tap it away (the bot may be waiting inside a move)
+		var n := coach_steps.size()
+		await wait(0.6)
+		await _shot("coach_%02d_L%d" % [coach_shots, level_idx + 1])
+		coach_shots += 1
+		if coach_on and coach_steps.size() == n:
+			coach_next()
+
+## Called by the UI when the player taps the coach.
+func coach_next() -> void:
+	if not coach_on:
 		return
-	if level_idx == 0 and not meta.seen("tut_swipe"):
+	coach_steps.pop_front()
+	if not coach_steps.is_empty():
+		_coach_show()
+		return
+	coach_on = false
+	ui.hide_coach()
+	last_input = time
+	if coach_after.is_valid():
+		var cb := coach_after
+		coach_after = Callable()
+		cb.call()
+	coach_closed.emit()
+
+## Spotlight areas, in screen pixels.
+func _cell_rect(c: int, r: int, grow := 1.0) -> Rect2:
+	var s := CELL * g * grow
+	return Rect2(cell_cx(c) - s / 2.0, cell_cy(r) - s / 2.0, s, s)
+
+func _cells_rect(ids: Array) -> Rect2:
+	var rr := Rect2()
+	for k in ids.size():
+		var id: int = ids[k]
+		var cr := _cell_rect(id % COLS, id / COLS)
+		rr = cr if k == 0 else rr.merge(cr)
+	return rr.grow(g)
+
+func _rub_rect() -> Rect2:
+	var ids := []
+	for r in ROWS:
+		for c in COLS:
+			if is_rub(c, r):
+				ids.append(r * COLS + c)
+	return _cells_rect(ids) if not ids.is_empty() else _board_rect()
+
+func _board_rect() -> Rect2:
+	return Rect2(wx(BX), wy(BY), COLS * CELL * g, ROWS * CELL * g)
+
+func _door_rect() -> Rect2:
+	var x := wx(door_col + 0.5)
+	return Rect2(x - g * 5.0, wy(BY - SAFE_H - 1.0), g * 10.0, (SAFE_H + 1.5) * g)
+
+func _boss_rect() -> Rect2:
+	var far: float = room.x0 if facing > 0 else room.x1
+	var x0 := wx(far)
+	var x1 := wx(_hazard_front())
+	var h := (maxf(BOSS_H, float(CHASER_H.get(boss_base, BOSS_H))) * boss_k + 2.5) * g
+	return Rect2(minf(x0, x1), wy(BY) - h, absf(x1 - x0), h + g)
+
+## A board cell that holds something special (a cover, a jar, a rune), for the spotlight.
+func _first_cover(t: String) -> int:
+	var best := -1
+	for id in wrapped:
+		if wrapped[id].t == t and (best < 0 or id < best):
+			best = id
+	return best
+
+const COVER_HELP := {
+	"sand": "Sand covers gems. Match next to them to wipe it off.",
+	"web": "Webbed gems are stuck. Match next to them to cut the web.",
+	"magma": "Lava blobs stick to gems. Match next to them to clear it.",
+	"bandage": "Bandaged gems are stuck. Match next to them to tear it off.",
+	"venom": "Venom spreads every move! Match next to it fast.",
+	"glass": "Black glass takes 2 matches next to it to break.",
+	"gold": "Gold gems are stuck. Match next to them twice.",
+	"curse": "The curse spreads every move! Match next to it fast.",
+}
+const BOSS_SHORT := {
+	"scorpion": "It throws sand on your gems and stings Zaki.",
+	"golem": "It smashes rocks up and slams in more sand.",
+	"spider": "It webs your gems and grabs your power-ups.",
+	"salamander": "It spits lava on gems and makes the sand pour faster.",
+	"mummy": "It bandages your gems and roars at Zaki.",
+	"cobra": "It spits spreading venom and mixes up the board.",
+	"anubis": "It takes your moves and smashes rocks up.",
+	"beetle": "It digs rocks up and seals gems in glass.",
+	"sphinx": "It turns gems to gold and mixes up the board.",
+	"pharaoh": "It curses gems, takes moves and bandages gems.",
+}
+
+func _tutorial_start() -> void:
+	tut_move = []
+	tut_lock = false
+	var swipe := level_idx == 0 and not meta.seen("tut_swipe")
+	if swipe:
 		var ms := all_moves()
-		var deep := 0.25 if dig else 0.0
-		ms.sort_custom(func(a, b): return _near_rub(a[0].x, a[0].y) + _near_rub(a[1].x, a[1].y) + deep * (a[0].y + a[1].y) > _near_rub(b[0].x, b[0].y) + _near_rub(b[1].x, b[1].y) + deep * (b[0].y + b[1].y))
+		ms.sort_custom(func(a, b): return _near_rub(a[0].x, a[0].y) + _near_rub(a[1].x, a[1].y) > _near_rub(b[0].x, b[0].y) + _near_rub(b[1].x, b[1].y))
 		if not ms.is_empty():
-			tut_move = ms[0]
-			ui.set_tip("Swipe a gem to make a line of 3. Matches next to the sand break it and free Zaki's door!")
-	elif level_idx >= 4 and not meta.seen("tip_boosters"):
+			var first: Array = ms[0]
+			var shown := coach("drain", [
+				{"rect": _door_rect(), "text": "Zaki must push this door open."},
+				{"rect": _rub_rect(), "text": "But sand blocks it! Match gems next to the sand to clear it."},
+				{"rect": ui.coach_target("danger"), "text": "Falling sand pushes Zaki back. Clear it before he hits the spikes!"},
+				{"rect": _cells_rect([first[0].y * COLS + first[0].x, first[1].y * COLS + first[1].x]), "text": "Swipe these two gems to make a line of 3."},
+			], func():
+				tut_move = first
+				tut_lock = not autotest)
+			if not shown:
+				tut_move = first
+		return
+	if bonus:
+		coach("bonus", [{"rect": Rect2(_collect_target() - Vector2(g * 6.0, g * 7.0), Vector2(g * 12.0, g * 12.0)), "text": "Every match drops a coin into Zaki's bag. Match all you can!"}])
+		return
+	if dig:
+		var dm := all_moves()
+		dm.sort_custom(func(a, b): return _bot_score(a) > _bot_score(b))
+		var bottom := Rect2(wx(BX), cell_cy(ROWS - 1) - CELL * g * 0.6, COLS * CELL * g, CELL * g * 1.2)
+		var steps := []
+		if not meta.seen("coach_dig"):
+			steps.append({"rect": _rub_rect(), "text": "Zaki is sealed in! Matched gems leave holes, and the sand falls in."})
+			steps.append({"rect": bottom, "text": "Dig a path down to the bottom so the sand drains out."})
+			meta.mark("coach_dig")
+		var tline := {"snake": "Hurry! The snake comes closer every second.", "water": "Hurry! The water rises every second.", "lava": "Hurry! The lava creeps closer every second."}
+		steps.append({"rect": ui.coach_target("danger"), "text": tline.get(trap, "Hurry!")})
+		var dfirst: Array = dm[0] if not dm.is_empty() else []
+		coach("trap_" + trap, steps, func():
+			if not dfirst.is_empty() and not meta.seen("tut_dig"):
+				meta.mark("tut_dig")
+				tut_move = dfirst)
+		return
+	if collect:
+		coach("collect", [
+			{"rect": Rect2(wx(door_col + 0.5) - facing * g * 3.5 - g * 4.0, wy(BY - 18.0) - g, g * 8.0, g * 18.0), "text": "No sand here! This door has a gem lock."},
+			{"rect": ui.coach_target("goals"), "text": "Match these gems to fill the lock and open the door."},
+		])
+		return
+	if L.boss:
+		var bd: Dictionary = BOSSES[boss_kind]
+		var bsteps := [{"rect": _boss_rect(), "text": "%s! %s" % [bd.name, BOSS_SHORT.get(boss_kind, "")]}]
+		if not meta.seen("coach_boss"):
+			meta.mark("coach_boss")
+			bsteps.append({"rect": ui.coach_target("extra"), "text": "It attacks every few moves. This count shows when the next attack comes."})
+		coach("boss_" + boss_kind, bsteps)
+		return
+	match mode:
+		"iron":
+			coach("iron", [{"rect": _rub_rect(), "text": "Iron is heavy. Make power-ups to smash it fast."}])
+		"chain":
+			coach("chain", [{"rect": _rub_rect(), "text": "Crystal cracks in chains. One hit cracks its neighbours too."}])
+		"crust":
+			coach("crust", [{"rect": _rub_rect(), "text": "Lava left alone for 6 moves turns into hard crust."}])
+		"wrap":
+			var w := _first_cover("bandage")
+			if w >= 0:
+				coach("wrap", [{"rect": _cell_rect(w % COLS, w / COLS, 1.5), "text": COVER_HELP.bandage}])
+		"race":
+			coach("race", [{"rect": ui.coach_target("danger"), "text": "No move limit, but the sand never stops. Be quick!"}])
+		"jars":
+			var j := _first_cover("jar")
+			if j >= 0:
+				coach("jars", [{"rect": _cell_rect(j % COLS, j / COLS, 1.5), "text": "Match next to a jar twice to break it. Each hides a rocket!"}])
+		"glass":
+			var gl := _first_cover("glass")
+			if gl >= 0:
+				coach("glass", [{"rect": _cell_rect(gl % COLS, gl / COLS, 1.5), "text": COVER_HELP.glass}])
+		"runes":
+			if not runes.is_empty():
+				coach("runes", [{"rect": _cells_rect(runes.keys()), "text": "Clear the gems on the glowing runes to light them all."}])
+		"curse":
+			var cu := _first_cover("curse")
+			if cu >= 0:
+				coach("curse", [{"rect": _cell_rect(cu % COLS, cu / COLS, 1.5), "text": COVER_HELP.curse}])
+	if level_idx >= 4 and not meta.seen("tip_boosters") and not coach_on:
 		meta.mark("tip_boosters")
-		ui.set_tip("Stuck? Use a booster below: Hammer, Shuffle or +5 Moves.", 6.0)
-	elif L.boss and not meta.seen("tip_boss"):
-		meta.mark("tip_boss")
-		ui.set_tip("Boss level! The monster replaces the gate. Free the door before it reaches Zaki.", 6.0)
+		coach("boosters", [{"rect": ui.coach_target("boosters"), "text": "Stuck? Use a booster: Hammer, Shuffle or +5 Moves."}])
+
+## The first time a boss covers your gems with something new, show it.
+func _coach_cover(t: String) -> void:
+	if not COVER_HELP.has(t) or meta.seen("coach_cover_" + t):
+		return
+	var id := _first_cover(t)
+	if id < 0:
+		return
+	if coach("cover_" + t, [{"rect": _cell_rect(id % COLS, id / COLS, 1.5), "text": COVER_HELP[t]}]):
+		await coach_closed
 
 func _tutorial_swapped() -> void:
 	if not tut_move.is_empty():
 		tut_move = []
+		tut_lock = false
 		if dig:
-			meta.mark("tut_dig")
-			ui.set_tip("The sand pours into the holes. Keep digging down!", 5.0)
+			ui.set_tip("The sand pours into the holes. Keep digging down!", 4.0)
 			return
 		meta.mark("tut_swipe")
-		ui.set_tip("Great! Keep going. When no sand is left against the door, Zaki escapes.", 5.0)
+		ui.set_tip("Great! Keep clearing the sand next to the door.", 4.0)
 
 const POWER_TIPS := {
 	"rocket": "Rocket! 4 in a line. Tap it or swap it to blast a whole row.",
@@ -2485,10 +2702,22 @@ const POWER_TIPS := {
 	"scarab": "Scarab! A 2x2 square. It flies into the sand and hits it hard.",
 }
 
+var power_tips_due: Array = []
+
+## A new power-up was made: explain it once the board settles (see _coach_powers).
 func _power_tip(kind: String) -> void:
-	if POWER_TIPS.has(kind) and not meta.seen("tip_" + kind):
-		meta.mark("tip_" + kind)
-		ui.set_tip(POWER_TIPS[kind], 4.5)
+	if POWER_TIPS.has(kind) and not meta.seen("coach_power_" + kind) and not power_tips_due.has(kind):
+		power_tips_due.append(kind)
+
+func _coach_powers() -> void:
+	while not power_tips_due.is_empty():
+		var kind: String = power_tips_due.pop_front()
+		for r in ROWS:
+			for c in COLS:
+				var m = grid[r][c]
+				if m != null and m.kind == kind and not wrapped.has(r * COLS + c):
+					coach("power_" + kind, [{"rect": _cell_rect(c, r, 1.6), "text": POWER_TIPS[kind]}])
+					return
 
 # ---------- music ----------
 func _music(key: String) -> void:
@@ -2546,7 +2775,7 @@ func _pointer(pressed: bool, pos: Vector2) -> void:
 	if pressed:
 		last_input = time
 		hint = []
-		if state != "idle":
+		if state != "idle" or coach_on:
 			return
 		if hammer_armed:
 			var hc := _raw_cell(pos)
@@ -2727,7 +2956,9 @@ func _process(dt: float) -> void:
 			var pc := clampi(ceili(area_sand * 100.0 / area0), 0, 100)
 			if pc != hud_pct:
 				_update_hud()
-		if (state == "idle" or state == "busy") and trap != "":
+		if coach_on:
+			pass   # a coach step is showing: nothing pours, pushes or regrows until it is closed
+		elif (state == "idle" or state == "busy") and trap != "":
 			# Sealed Chamber: the threat closes in with time, whatever the debris does
 			_dig_drain()
 			_dig_tick(dt)
@@ -2829,7 +3060,7 @@ func _process(dt: float) -> void:
 				n += 1
 		var target = float(n) / float((room.y1 - room.y0) * 2)
 		hero_strain += (target - hero_strain) * minf(1.0, dt * 4.0)
-	if state == "idle" and time - last_input > 5.5 and hint.is_empty():
+	if state == "idle" and not coach_on and tut_move.is_empty() and time - last_input > 5.5 and hint.is_empty():
 		var mv = find_move()
 		if not mv.is_empty():
 			hint = mv
@@ -4273,6 +4504,8 @@ func _boss_attack() -> void:
 		"curse":
 			_cover_random("curse", 2, mouth)
 	await wait(0.7)
+	var cover_t: String = {"wrap": "bandage", "eat": "web"}.get(atk, atk)
+	await _coach_cover(cover_t)
 
 ## Draw a gem cover (or a jar standing in for the gem).
 func _draw_cover(ci: CanvasItem, ctr: Vector2, s: float, d: Dictionary, c: int, r: int) -> void:
@@ -4385,8 +4618,20 @@ func _bot_move() -> void:
 	var ms = all_moves()
 	if ms.is_empty():
 		return
-	ms.sort_custom(func(a, b): return _near_rub(a[0].x, a[0].y) + _near_rub(a[1].x, a[1].y) + (0.25 if dig else 0.0) * (a[0].y + a[1].y) > _near_rub(b[0].x, b[0].y) + _near_rub(b[1].x, b[1].y) + (0.25 if dig else 0.0) * (b[0].y + b[1].y))
+	ms.sort_custom(func(a, b): return _bot_score(a) > _bot_score(b))
 	await try_swap(ms[0][0], ms[0][1])
+
+## How good a swap looks to the test bot: near the debris (or digging deep), or on Gem Lock levels the colours still needed.
+func _bot_score(mv: Array) -> float:
+	var a: Vector2i = mv[0]
+	var b: Vector2i = mv[1]
+	var s := _near_rub(a.x, a.y) + _near_rub(b.x, b.y) + (0.25 if dig else 0.0) * (a.y + b.y)
+	if collect:
+		for p in [a, b]:
+			var col := color_at(p.x, p.y)
+			if col >= 0 and got[col] < need[col]:
+				s += 1.0 + float(need[col] - got[col]) / maxf(1.0, float(need[col]))
+	return s
 
 func _run_autotest() -> void:
 	await wait(1.2)
@@ -4411,6 +4656,9 @@ func _run_autotest() -> void:
 		await _shot("L%d_a_start" % (lv + 1))
 		var n := 0
 		while state != "won" and state != "lost" and n < 60:
+			if coach_on:
+				await wait(0.2)
+				continue
 			if state == "idle":
 				if think > 0.0:
 					await wait(think)
@@ -4445,6 +4693,9 @@ func _run_autotest() -> void:
 		begin_bonus()
 		var nb := 0
 		while state != "won" and nb < 30:
+			if coach_on:
+				await wait(0.2)
+				continue
 			if state == "idle":
 				await _bot_move()
 				nb += 1
@@ -4478,4 +4729,80 @@ func _run_autotest() -> void:
 		ui.map_view.scroll_to(wv * 10 + 4)
 		await wait(0.8)
 		await _shot("98_map_w%d" % (wv + 1))
+	get_tree().quit()
+
+# ---------- balance check: the bot plays levels many times and logs how each run went ----------
+## Run with: godot --headless --fixed-fps 60 --path . -- --balance
+## BAL_LEVELS="1-100" BAL_RUNS=10 BAL_THINK=2.5 BAL_OUT=/path/results.txt
+func _run_balance() -> void:
+	await wait(0.5)
+	ui.hide_title()
+	var lv_list := []
+	var spec := OS.get_environment("BAL_LEVELS")
+	if spec == "":
+		spec = "1-100"
+	for part in spec.split(","):
+		if part.contains("-"):
+			var ab := part.split("-")
+			for k in range(int(ab[0]), int(ab[1]) + 1):
+				lv_list.append(k - 1)
+		elif part != "":
+			lv_list.append(int(part) - 1)
+	var runs := int(OS.get_environment("BAL_RUNS")) if OS.get_environment("BAL_RUNS") != "" else 10
+	var seed0 := int(OS.get_environment("BAL_SEED")) if OS.get_environment("BAL_SEED") != "" else 0
+	var think := float(OS.get_environment("BAL_THINK")) if OS.get_environment("BAL_THINK") != "" else 2.5
+	var out_path := OS.get_environment("BAL_OUT")
+	for lv in lv_list:
+		for run in runs:
+			meta.lives = 99
+			var sd: int = (lv + 1) * 1000 + run + seed0
+			seed(sd)
+			ui.hide_overlay()
+			ui.hide_map()
+			begin_level(lv, [])
+			var start_moves := moves
+			end_moves = 0
+			var t0 := time
+			var n := 0
+			var peak := 0.0
+			var outcome := ""
+			while true:
+				if state == "won" or state == "lost":
+					outcome = state
+					break
+				if n >= 150 or time - t0 > 900.0:
+					outcome = "timeout"
+					break
+				if state == "idle":
+					await wait(think)
+					if state != "idle":
+						continue
+					await _bot_move()
+					n += 1
+				else:
+					await wait(0.1)
+				peak = maxf(peak, hz_p)
+			var prog := 1.0
+			if collect:
+				var tot := 0
+				var have := 0
+				for k in NCOL:
+					tot += need[k]
+					have += mini(got[k], need[k])
+				prog = float(have) / maxf(1.0, float(tot))
+			elif dig:
+				prog = clampf(float(dig_out) / float(DIG_WIN), 0.0, 1.0)
+			elif area0 > 0:
+				prog = 1.0 - clampf(float(area_sand) / float(area0), 0.0, 1.0)
+			var line := "BAL level=%d mode=%s trap=%s boss=%s seed=%d result=%s moves=%d moves_left=%d start_moves=%d progress=%.2f danger_peak=%.2f secs=%d" % [lv + 1, mode, trap, L.boss, sd, outcome, n, end_moves if outcome != "timeout" else moves, start_moves, prog, peak, int(time - t0)]
+			print(line)
+			if out_path != "":
+				var f := FileAccess.open(out_path, FileAccess.READ_WRITE) if FileAccess.file_exists(out_path) else FileAccess.open(out_path, FileAccess.WRITE)
+				if f:
+					f.seek_end()
+					f.store_line(line)
+					f.close()
+			level_gen += 1   # stop the pending win/lose card from this run
+			await wait(0.2)
+	print("BAL done")
 	get_tree().quit()

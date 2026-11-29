@@ -56,6 +56,10 @@ var vsize := Vector2(720, 1280)
 var bar: Control
 var bar_btns := {}
 var tip_panel: PanelContainer
+var coach_layer: CoachLayer
+var coach_panel: PanelContainer
+var coach_label: Label
+var coach_more: Label
 var tip_label: Label
 var tip_tw: Tween
 var praise_label: Label
@@ -82,6 +86,54 @@ var nolives_timer: Label
 var sec_t := 0.0
 
 ## The danger track: Zaki on one end, the threat on the other. They get closer as the danger grows.
+## The coach: dims the screen except one spot, with a bouncing arrow pointing at it.
+## Tapping anywhere moves on (after a short pause, so a stray tap can't skip it).
+class CoachLayer extends Control:
+	var hole := Rect2()
+	var t := 0.0
+	var ready_t := 0.0
+	var game: Node
+	func _process(dt: float) -> void:
+		if visible:
+			t += dt
+			queue_redraw()
+	func _gui_input(ev: InputEvent) -> void:
+		if ev is InputEventMouseButton and not ev.pressed and ev.button_index == MOUSE_BUTTON_LEFT and t >= ready_t:
+			accept_event()
+			game.coach_next()
+	func _draw() -> void:
+		var dim := Color(0.02, 0.01, 0.05, 0.66)
+		var h: Rect2 = hole.grow(10.0)
+		var W := size.x
+		var H := size.y
+		draw_rect(Rect2(0, 0, W, maxf(0.0, h.position.y)), dim)
+		draw_rect(Rect2(0, h.end.y, W, maxf(0.0, H - h.end.y)), dim)
+		draw_rect(Rect2(0, h.position.y, maxf(0.0, h.position.x), h.size.y), dim)
+		draw_rect(Rect2(h.end.x, h.position.y, maxf(0.0, W - h.end.x), h.size.y), dim)
+		var sb := StyleBoxFlat.new()
+		sb.draw_center = false
+		sb.border_color = Color(1.0, 0.83, 0.3, 0.75 + 0.25 * sin(t * 5.0))
+		sb.set_border_width_all(5)
+		sb.set_corner_radius_all(18)
+		sb.expand_margin_left = 4.0
+		sb.expand_margin_right = 4.0
+		sb.expand_margin_top = 4.0
+		sb.expand_margin_bottom = 4.0
+		draw_style_box(sb, h)
+		# arrow from the text side toward the spot
+		var below := h.get_center().y < H * 0.5
+		var bob := sin(t * 6.0) * 10.0
+		var tipp := Vector2(clampf(h.get_center().x, 60.0, W - 60.0), (h.end.y + 18.0 + bob) if below else (h.position.y - 18.0 - bob))
+		var col := Color(1.0, 0.83, 0.3)
+		var pts: PackedVector2Array
+		if below:
+			pts = PackedVector2Array([tipp, tipp + Vector2(-26, 30), tipp + Vector2(26, 30)])
+		else:
+			pts = PackedVector2Array([tipp, tipp + Vector2(-26, -30), tipp + Vector2(26, -30)])
+		draw_colored_polygon(pts, col)
+		var y2 := tipp.y + (30.0 if below else -30.0)
+		draw_rect(Rect2(tipp.x - 9, y2 if below else y2 - 34.0, 18, 34), col)
+
 class DangerBar extends Control:
 	var p := 0.0
 	var pouring := false
@@ -512,6 +564,29 @@ func build() -> void:
 	toast_panel.modulate.a = 0.0
 	root.add_child(toast_panel)
 
+	# ----- coach (first-time teaching) -----
+	coach_layer = CoachLayer.new()
+	coach_layer.game = game
+	coach_layer.set_anchors_preset(Control.PRESET_FULL_RECT)
+	coach_layer.mouse_filter = Control.MOUSE_FILTER_STOP
+	coach_layer.visible = false
+	root.add_child(coach_layer)
+	coach_panel = PanelContainer.new()
+	coach_panel.add_theme_stylebox_override("panel", _box(Color(0.1, 0.07, 0.16, 0.97), GOLD, 26, 4, 22))
+	coach_panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	var cv := VBoxContainer.new()
+	cv.add_theme_constant_override("separation", 6)
+	coach_label = _label("", font_display, 38, INK)
+	coach_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	coach_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	coach_label.custom_minimum_size = Vector2(560, 0)
+	cv.add_child(coach_label)
+	coach_more = _label("Tap to continue", font_black, 22, Color("ffd34a"))
+	coach_more.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	cv.add_child(coach_more)
+	coach_panel.add_child(cv)
+	coach_layer.add_child(coach_panel)
+
 	# ----- journey map -----
 	map_layer = Control.new()
 	map_layer.set_anchors_preset(Control.PRESET_FULL_RECT)
@@ -794,6 +869,56 @@ func refresh_bar() -> void:
 		b.queue_redraw()
 	bar_coins_label.text = str(game.meta.coins)
 	bar_coins.reset_size()
+
+func show_coach(rect: Rect2, text: String, more: bool) -> void:
+	set_tip("")
+	if toast_tw:
+		toast_tw.kill()
+	toast_panel.modulate.a = 0.0
+	coach_layer.hole = rect
+	coach_layer.t = 0.0
+	coach_layer.ready_t = 0.45
+	coach_layer.size = vsize
+	coach_label.text = text
+	coach_more.text = "Tap to continue" if more else "Tap to play"
+	coach_panel.size = Vector2.ZERO
+	coach_panel.reset_size()
+	var ps := coach_panel.get_combined_minimum_size()
+	var below := rect.get_center().y < vsize.y * 0.5
+	var y := (rect.end.y + 92.0) if below else (rect.position.y - 92.0 - ps.y)
+	y = clampf(y, 20.0, vsize.y - ps.y - 20.0)
+	coach_panel.position = Vector2((vsize.x - ps.x) / 2.0, y)
+	if not coach_layer.visible:
+		coach_layer.modulate.a = 0.0
+		coach_layer.visible = true
+		create_tween().tween_property(coach_layer, "modulate:a", 1.0, 0.25)
+	else:
+		coach_panel.modulate.a = 0.0
+		create_tween().tween_property(coach_panel, "modulate:a", 1.0, 0.2)
+
+func hide_coach() -> void:
+	if coach_layer:
+		coach_layer.visible = false
+
+## Screen rectangle of a HUD part the coach can point at.
+func coach_target(what: String) -> Rect2:
+	match what:
+		"danger":
+			return danger_bar.get_global_rect()
+		"goals":
+			return goal_row.get_global_rect()
+		"extra":
+			var r := extra_label.get_global_rect()
+			return Rect2(r.position, Vector2(maxf(r.size.x, 160.0), maxf(r.size.y, 30.0)))
+		"boosters":
+			var rr := Rect2()
+			var k := 0
+			for key in bar_btns:
+				var br: Rect2 = bar_btns[key].get_global_rect()
+				rr = br if k == 0 else rr.merge(br)
+				k += 1
+			return rr
+	return Rect2(vsize / 2.0 - Vector2(100, 100), Vector2(200, 200))
 
 func set_tip(text: String, hold := 0.0) -> void:
 	if tip_tw:
