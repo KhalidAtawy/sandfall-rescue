@@ -57,7 +57,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq xvfb libgl1-mesa-dri libglx-mesa0 > /dev/null
-          mkdir -p shots
+          mkdir -p shots && touch shots/.gdignore   # keep screenshots out of the exported game
           SHOTS_DIR=$PWD/shots xvfb-run -a -s "-screen 0 1080x1920x24" timeout 1600 \
             godot --path . --rendering-driver opengl3 --resolution 720x1280 --audio-driver Dummy -- --autotest 2>&1 | tee autotest.log || true
           ls -la shots
